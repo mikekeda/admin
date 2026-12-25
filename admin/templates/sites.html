@@ -94,10 +94,10 @@
           {{ python_version }}
         </td>
         <td>
-          {{ metric.pep8_violations }}
+          {% if metric.pep8_violations is none %}<span title="The linter did not run">&ndash;</span>{% else %}{{ metric.pep8_violations }}{% endif %}
         </td>
         <td>
-          {{ metric.pylint_violations }}
+          {% if metric.pylint_violations is none %}<span title="The linter did not run">&ndash;</span>{% else %}{{ metric.pylint_violations }}{% endif %}
         </td>
         <td>
           {% if metric.test_coverage %}{{ metric.test_coverage|round(2) }}{% endif %}

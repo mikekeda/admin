@@ -122,8 +122,8 @@
         drawChart('Ping', 'ping (ms)', _metrics, 1, 'ping_div', container_width, 500);
         drawChart('Response status', '', _metrics, 2, 'status_div', container_width, 100);
         drawChart('Response size', 'size (kB)', _metrics, 3, 'size_div', container_width, 100);
-        drawChart('pylint violations', '', _builds, 1, 'pylint_violations_div', container_width, 100);
-        drawChart('PEP8 violations', '', _builds, 2, 'pep8_violations_div', container_width, 100);
+        drawChart('pylint violations', '', _builds, 2, 'pylint_violations_div', container_width, 100);
+        drawChart('PEP8 violations', '', _builds, 1, 'pep8_violations_div', container_width, 100);
         drawChart('Test coverage', '', _builds, 3, 'test_coverage_div', container_width, 100);
     }
 
@@ -140,6 +140,7 @@
             title: title,
             width: width,
             height: height,
+            interpolateNulls: true,
             hAxis: {
                 format: 'dd hh:mm',
                 gridlines: {

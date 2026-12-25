@@ -4,7 +4,7 @@ import stat
 import subprocess
 
 import git
-from sqlalchemy import insert
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import create_async_engine
 import pytest
 
@@ -13,7 +13,7 @@ if os.environ.get("ADMIN_DB_NAME") is None:
     os.environ["ADMIN_DB_NAME"] = "test_admin"
 
 from admin import utils
-from admin.models import Base, hash_password, User
+from admin.models import Base, hash_password, JenkinsBuild, Repo, User
 from admin.views import app
 from admin.settings import get_env_var
 
@@ -164,25 +164,79 @@ def test_format_requirement():
     assert utils.format_requirement(raw, None, None) == raw
 
 
-def test_count_pylint_violations():
-    report = [
-        "************* Module run\n",
-        "run.py:1:0: C0114: Missing module docstring (missing-module-docstring)\n",
-        "tool/utils.py:10: [E1121(too-many-function-args), check_news] Too many positional arguments\n",
-        ".pylintrc:1: [E0015(unrecognized-option), ] Unrecognized option found: cache-size\n",
-        "xargs: pylint: No such file or directory\n",
-        "Your code has been rated at 8.12/10 (previous run: 8.12/10, +0.00)\n",
-    ]
-    assert utils.count_matching_lines(report, utils.PYLINT_VIOLATION_RE) == 2
+def test_count_pylint_violations(tmp_path):
+    report = tmp_path / "pylint.report"
+    report.write_text(
+        "************* Module run\n"
+        "run.py:1:0: C0114: Missing module docstring (missing-module-docstring)\n"
+        "tool/utils.py:10: [E1121(too-many-function-args), check_news] Too many positional arguments\n"
+        ".pylintrc:1: [E0015(unrecognized-option), ] Unrecognized option found: cache-size\n"
+        "Your code has been rated at 8.12/10 (previous run: 8.12/10, +0.00)\n"
+    )
+    assert utils.count_violations(str(report), utils.PYLINT_VIOLATION_RE) == 2
+
+    report.write_text("Your code has been rated at 10.00/10\n")
+    assert utils.count_violations(str(report), utils.PYLINT_VIOLATION_RE) == 0
 
 
-def test_count_pep8_violations():
-    report = [
-        "./api/tests.py:33:1: E402 module level import not at top of file\n",
-        "tool/context_processors.py:20:25: W503 line break before binary operator\n",
-        "/tmp/jenkins1472401243911634443.sh: 23: pycodestyle: not found\n",
-    ]
-    assert utils.count_matching_lines(report, utils.PEP8_VIOLATION_RE) == 2
+def test_count_pep8_violations(tmp_path):
+    report = tmp_path / "pep8.report"
+    report.write_text(
+        "./api/tests.py:33:1: E402 module level import not at top of file\n"
+        "tool/context_processors.py:20:25: W503 line break before binary operator\n"
+    )
+    assert utils.count_violations(str(report), utils.PEP8_VIOLATION_RE) == 2
+
+    report.write_text("")  # pycodestyle prints nothing when the code is clean.
+    assert utils.count_violations(str(report), utils.PEP8_VIOLATION_RE) == 0
+
+
+async def _save_build(status: str) -> list:
+    engine = create_async_engine(DB_URL)
+    await utils.save_build_info(engine, "Jess_blog", 7, status)
+    async with engine.connect() as conn:
+        builds = (await conn.execute(select(JenkinsBuild))).fetchall()
+    await engine.dispose()
+    return builds
+
+
+async def _add_repo() -> None:
+    engine = create_async_engine(DB_URL)
+    async with engine.begin() as conn:
+        await conn.execute(insert(Repo).values({"title": "Jess blog", "name": "jess-blog"}))
+    await engine.dispose()
+
+
+def test_save_build_info_tells_a_missing_linter_from_no_violations(setup, tmp_path, monkeypatch):
+    async def is_black(site):
+        return ""
+
+    reports = tmp_path / "workspace" / "Jess_blog" / "reports"
+    reports.mkdir(parents=True)
+    build = tmp_path / "jobs" / "Jess_blog" / "builds" / "7"
+    build.mkdir(parents=True)
+    (build / "changelog.xml").write_text("commit abc123\n    Fix things\n")
+    monkeypatch.setattr(utils, "JENKINS_HOME", str(tmp_path))
+    monkeypatch.setattr(utils, "check_black_status", is_black)
+    asyncio.run(_add_repo())
+    asyncio.run(_save_build("STARTED"))
+
+    for pep8, pylint, expected in (
+        ("/tmp/jenkins17.sh: 21: pycodestyle: not found\n", "xargs: pylint: No such file or directory\n", (None, None)),
+        ("", "Your code has been rated at 10.00/10\n", (0, 0)),
+        ("", "run.py:1:0: C0114: Missing module docstring (missing-module-docstring)\n", (0, 1)),
+    ):
+        (reports / "pep8.report").write_text(pep8)
+        (reports / "pylint.report").write_text(pylint)
+        (saved,) = asyncio.run(_save_build("SUCCESS"))
+        assert (saved.pep8_violations, saved.pylint_violations) == expected
+        assert (saved.status.value, saved.commit, saved.commit_message) == ("SUCCESS", "abc123", "Fix things")
+
+    # A job without linters writes no reports; the build must still be saved.
+    (reports / "pep8.report").unlink()
+    (reports / "pylint.report").unlink()
+    (saved,) = asyncio.run(_save_build("SUCCESS"))
+    assert (saved.pep8_violations, saved.pylint_violations) == (None, None)
 
 
 def test_check_requirements_installable_raises_on_pip_failure(tmp_path, monkeypatch):

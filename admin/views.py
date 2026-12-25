@@ -180,8 +180,8 @@ async def site_page(request, repo_name: str):
     builds = [
         [
             b.started.isoformat(),
-            b.pep8_violations or 0,
-            b.pylint_violations or 0,
+            b.pep8_violations,  # The chart skips None (failed build, or the linter did not run).
+            b.pylint_violations,
             b.test_coverage or 0,
         ]
         for b in builds

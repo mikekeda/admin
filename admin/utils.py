@@ -40,6 +40,8 @@ REQUIREMENT_RE = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?P<extras>\[
 # Matches pylint's default ("f.py:1:0: C0114:") and parseable ("f.py:1: [C0114(...)") formats.
 PYLINT_VIOLATION_RE = re.compile(r"^(?!\.pylintrc:)[^*\s].*:\d+:(?:\d+:)? \[?[CRWEF]\d{4}\b")
 PEP8_VIOLATION_RE = re.compile(r"^.+:\d+:\d+: [EWC]\d{3} ")
+# All that is in the report when the linter is not installed ("job.sh: 21: pycodestyle: not found").
+LINTER_MISSING_RE = re.compile(r": (?:not found|No such file or directory)$")
 # Shared by the check and the "make black" action so they agree; matches the 120 used by pycodestyle in Jenkins.
 BLACK_OPTIONS = '--line-length 120 --extend-exclude "/(migrations|alembic|node_modules)/"'
 
@@ -486,9 +488,19 @@ async def update_frontend(repo_name: str) -> None:
     )
 
 
-def count_matching_lines(lines: Iterable[str], pattern: re.Pattern) -> int:
-    """Count report lines that are real violations (tool errors such as 'not found' are skipped)."""
-    return sum(1 for line in lines if pattern.match(line))
+def count_violations(report: str, pattern: re.Pattern) -> Optional[int]:
+    """Count the violations in a lint report; None means the linter did not run, which is not the same as 0."""
+    try:
+        with open(report, "r") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return None
+
+    count = sum(1 for line in lines if pattern.match(line))
+    if not count and any(LINTER_MISSING_RE.search(line) for line in lines):
+        return None
+
+    return count
 
 
 async def save_build_info(engine: AsyncEngine, jenkins_site: str, build_number: int, status: str) -> None:
@@ -505,20 +517,15 @@ async def save_build_info(engine: AsyncEngine, jenkins_site: str, build_number: 
         except FileNotFoundError:
             test_coverage = 0
 
+        reports = f"{JENKINS_HOME}/workspace/{jenkins_site}/reports"
         values = {
             "black_status": await check_black_status(jenkins_site.lower()),
             "test_coverage": float(test_coverage),
-            "pep8_violations": 0,
-            "pylint_violations": 0,
+            "pep8_violations": count_violations(f"{reports}/pep8.report", PEP8_VIOLATION_RE),
+            "pylint_violations": count_violations(f"{reports}/pylint.report", PYLINT_VIOLATION_RE),
             "commit": "",
             "commit_message": "",
         }
-
-        with open(f"{JENKINS_HOME}/workspace/{jenkins_site}/reports/pylint.report", "r") as f:
-            values["pylint_violations"] = count_matching_lines(f, PYLINT_VIOLATION_RE)
-
-        with open(f"{JENKINS_HOME}/workspace/{jenkins_site}/reports/pep8.report", "r") as f:
-            values["pep8_violations"] = count_matching_lines(f, PEP8_VIOLATION_RE)
 
         # Get commit, commit_message.
         with open(

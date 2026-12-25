@@ -1,4 +1,6 @@
 coverage==7.18.0
+pycodestyle==2.15.0
+pylint==4.2.1
 pytest==9.2.0
 pytest-cov==7.1.0
 sanic-testing==24.6.0
