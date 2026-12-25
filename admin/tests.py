@@ -3,6 +3,8 @@ import json
 import os
 import stat
 import subprocess
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import git
 from sqlalchemy import insert, select
@@ -13,7 +15,7 @@ import pytest
 if os.environ.get("ADMIN_DB_NAME") is None:
     os.environ["ADMIN_DB_NAME"] = "test_admin"
 
-from admin import utils
+from admin import utils, views
 from admin.models import Base, hash_password, JenkinsBuild, Repo, User
 from admin.views import app
 from admin.settings import get_env_var
@@ -271,15 +273,16 @@ def test_get_npm_version_asks_only_for_the_latest_release():
     assert session.requested == ["https://registry.npmjs.org/@mui/material/latest"]
 
 
+class _FakeRedis(dict):
+    async def get(self, key):
+        return super().get(key)
+
+    async def set(self, key, value, ex=None):
+        self[key] = value
+
+
 def test_get_npm_version_does_not_mix_up_versions_of_different_apps(monkeypatch):
-    class Redis(dict):
-        async def get(self, key):
-            return super().get(key)
-
-        async def set(self, key, value, ex=None):
-            self[key] = value
-
-    monkeypatch.setattr(app.ctx, "redis", Redis(), raising=False)
+    monkeypatch.setattr(app.ctx, "redis", _FakeRedis(), raising=False)
     session = _NpmSession("4.0.0")
 
     async def check(version):
@@ -434,6 +437,188 @@ def test_update_remote_raises_when_push_fails(tmp_path):
         utils.update_remote(str(work), ["requirements.txt"], "msg")
 
 
+class _FakePyPI:
+    """Stands in for aiohttp's ClientSession and knows the latest version of three packages."""
+
+    latest = {"celery": "5.7.0", "sqlalchemy": "2.1.10", "pytest": "9.2.0"}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    @asynccontextmanager
+    async def get(self, url):
+        version = self.latest[url.removeprefix("https://pypi.org/pypi/").removesuffix("/json")]
+
+        async def json_body():
+            return {"info": {"version": version}}
+
+        yield SimpleNamespace(json=json_body)
+
+
+REQUIREMENTS = """celery==5.6.3
+python-dateutil==2.9.0.post0  # held: celery requires exactly this
+-e git+https://example.com/django-jenkins.git#egg=django-jenkins
+sqlalchemy[asyncio]==2.1.9
+"""
+
+
+@pytest.fixture
+def demo_app(tmp_path, monkeypatch):
+    """The checkout of an app called Demo, with two remotes. Only PyPI, Redis and the app's pip are fake."""
+    work = tmp_path / "sites" / "demo"
+    for name in ("origin", "github"):
+        _git("init", "--bare", "-b", "main", str(tmp_path / f"{name}.git"), cwd=tmp_path)
+    _git("init", "-b", "main", str(work), cwd=tmp_path)
+    (work / "requirements.txt").write_text(REQUIREMENTS)
+    (work / "requirements-dev.txt").write_text("pytest==9.2.0\n")
+    for args in (
+        ("config", "user.email", "t@t"),
+        ("config", "user.name", "t"),
+        ("remote", "add", "origin", str(tmp_path / "origin.git")),
+        ("remote", "add", "github", str(tmp_path / "github.git")),
+        ("add", "."),
+        ("commit", "-m", "first"),
+        ("push", "origin", "main"),
+        ("push", "github", "main"),
+    ):
+        _git(*args, cwd=work)
+
+    pip = tmp_path / "env" / "demo" / "bin" / "pip"
+    pip.parent.mkdir(parents=True)
+    pip.write_text(f"#!/bin/sh\ncat requirements.txt > {tmp_path}/checked_by_pip\n")
+    pip.chmod(0o755)
+
+    monkeypatch.setenv("ADMIN_REPO_PREFIX", f"{tmp_path}/sites/")
+    monkeypatch.setattr(utils, "ENV_FOLDER", str(tmp_path / "env"))
+    monkeypatch.setattr(utils, "ClientSession", _FakePyPI)
+    monkeypatch.setattr(app.ctx, "redis", _FakeRedis(), raising=False)
+
+    return work
+
+
+def _push_from_another_clone(tmp_path):
+    """Push a commit to origin that the app's checkout does not have yet; return its hash."""
+    other = tmp_path / "other"
+    _git("clone", str(tmp_path / "origin.git"), str(other), cwd=tmp_path)
+    _git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "from the Mac", cwd=other)
+    _git("push", "origin", "main", cwd=other)
+    return git.Repo(other).head.commit.hexsha
+
+
+def test_update_requirements_bumps_pins_commits_and_pushes(demo_app, tmp_path):
+    upstream = _push_from_another_clone(tmp_path)
+
+    asyncio.run(utils.update_requirements("Demo"))
+
+    # Held, editable and unpinned lines stay as they are.
+    updated = REQUIREMENTS.replace("5.6.3", "5.7.0").replace("2.1.9", "2.1.10")
+    assert (demo_app / "requirements.txt").read_text() == updated
+    assert (tmp_path / "checked_by_pip").read_text() == updated
+
+    repo = git.Repo(demo_app)
+    commit = repo.head.commit
+    assert commit.message.strip() == (
+        "Updated requirements.txt (automatically)\ncelery: 5.6.3->5.7.0, sqlalchemy[asyncio]: 2.1.9->2.1.10"
+    )
+    assert [parent.hexsha for parent in commit.parents] == [upstream]
+    assert list(commit.stats.files) == ["requirements.txt"]
+    assert not repo.is_dirty(untracked_files=True)
+    for name in ("origin", "github"):
+        assert git.Repo(tmp_path / f"{name}.git").commit("main") == commit
+
+
+def test_update_requirements_updates_only_the_selected_packages(demo_app):
+    asyncio.run(utils.update_requirements("Demo", {"celery"}))
+
+    assert (demo_app / "requirements.txt").read_text() == REQUIREMENTS.replace("5.6.3", "5.7.0")
+    assert git.Repo(demo_app).head.commit.message.strip().endswith("\ncelery: 5.6.3->5.7.0")
+
+
+def test_update_requirements_changes_nothing_when_up_to_date(demo_app, tmp_path, monkeypatch):
+    monkeypatch.setattr(_FakePyPI, "latest", {"celery": "5.6.3", "sqlalchemy": "2.1.9", "pytest": "9.2.0"})
+    head = git.Repo(demo_app).head.commit
+
+    asyncio.run(utils.update_requirements("Demo"))
+
+    assert git.Repo(demo_app).head.commit == head
+    assert not git.Repo(demo_app).is_dirty(untracked_files=True)
+    assert not (tmp_path / "checked_by_pip").exists()
+
+
+def test_update_requirements_refuses_a_diverged_checkout(demo_app, tmp_path):
+    upstream = _push_from_another_clone(tmp_path)
+    _git("commit", "--allow-empty", "-m", "made on the server", cwd=demo_app)
+
+    with pytest.raises(git.GitCommandError):
+        asyncio.run(utils.update_requirements("Demo"))
+
+    assert (demo_app / "requirements.txt").read_text() == REQUIREMENTS
+    assert git.Repo(tmp_path / "origin.git").commit("main").hexsha == upstream
+
+
+def _record_updates(monkeypatch) -> list:
+    """Replace everything that updates an app; return the list the calls are recorded in."""
+    calls = []
+    for name in ("update_requirements", "make_code_black", "update_frontend"):
+
+        async def record(*args, _name=name):
+            calls.append((_name, *args))
+
+        monkeypatch.setattr(views, name, record)
+
+    return calls
+
+
+def _login() -> dict:
+    credentials = {"username": test_username, "password": test_password}
+    _, response = app.test_client.post("/login", data=credentials, allow_redirects=False)
+    return {"session": response.cookies["session"]}
+
+
+def test_home_page_updates_only_the_ticked_apps(setup, monkeypatch):
+    calls = _record_updates(monkeypatch)
+    form = {"backend__Coding Interview Questions": "on", "backend__Chat": "on", "black__Chat": "on"}
+
+    # Anonymous user - redirect to login page.
+    _, response = app.test_client.post("/", data=form, allow_redirects=False)
+    assert (response.status, response.headers["Location"], calls) == (302, "/login", [])
+
+    cookies = _login()
+    _, response = app.test_client.post("/", data=form, cookies=cookies, allow_redirects=False)
+    assert (response.status, response.headers["Location"]) == (302, "/")
+    assert sorted(calls) == [
+        ("make_code_black", "Chat"),
+        ("update_requirements", "Chat"),
+        ("update_requirements", "Coding Interview Questions"),
+    ]
+
+
+def test_site_page_updates_only_the_ticked_packages(setup, monkeypatch):
+    calls = _record_updates(monkeypatch)
+
+    _, response = app.test_client.post(
+        "/sites/Chat/update", data={"celery": "on", "redis": "on"}, cookies=_login(), allow_redirects=False
+    )
+
+    assert (response.status, response.headers["Location"]) == (302, "/sites/Chat")
+    assert calls == [("update_requirements", "Chat", {"celery", "redis"})]
+
+
+def test_updates_need_a_csrf_token(setup, monkeypatch):
+    calls = _record_updates(monkeypatch)
+    cookies = _login()
+    monkeypatch.setitem(app.config, "WTF_CSRF_ENABLED", True)
+
+    for url, form in (("/", {"backend__Chat": "on"}), ("/sites/Chat/update", {"celery": "on"})):
+        _, response = app.test_client.post(url, data=form, cookies=cookies, allow_redirects=False)
+        assert response.status == 403
+
+    assert calls == []
+
+
 def test_make_code_black_commits_partial_results_and_raises(tmp_path, monkeypatch):
     (tmp_path / "ugly.py").write_text("x = [1,\n  2]\n")
     locked = tmp_path / "locked.py"
@@ -484,7 +669,6 @@ class _FakeSessionmaker:
 
 
 def test_check_sites_survives_failures_and_saves_metrics(monkeypatch):
-    from types import SimpleNamespace
     from datetime import timedelta
     import requests
     from admin import tasks
@@ -521,7 +705,6 @@ def test_check_sites_survives_failures_and_saves_metrics(monkeypatch):
 
 
 def test_api_authentication_does_not_log_in(monkeypatch):
-    from types import SimpleNamespace
     from sanic_session.base import SessionDict
 
     async def fake_authenticate(ex, token):
