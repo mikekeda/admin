@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import stat
 import subprocess
@@ -291,6 +292,30 @@ def test_get_npm_version_does_not_mix_up_versions_of_different_apps(monkeypatch)
     # The same version again comes from the cache.
     assert asyncio.run(check("3.7.1")) == ["jquery", "3.7.1", "4.0.0"]
     assert len(session.requested) == 2
+
+
+def test_get_npm_status_reads_package_json_from_frontend_or_static(tmp_path, monkeypatch):
+    for path, package in (
+        ("new_app/frontend", "react"),
+        ("old_app/static", "jquery"),
+        ("both/frontend", "react"),
+        ("both/static", "jquery"),
+    ):
+        (tmp_path / path).mkdir(parents=True)
+        (tmp_path / path / "package.json").write_text(json.dumps({"dependencies": {package: "^1.0.0"}}))
+    (tmp_path / "no_frontend").mkdir()
+
+    async def get_npm_version(package, current_version, _session):
+        return package, current_version, "2.0.0"
+
+    monkeypatch.setenv("ADMIN_REPO_PREFIX", f"{tmp_path}/")
+    monkeypatch.setattr(utils, "get_npm_version", get_npm_version)
+
+    assert asyncio.run(utils.get_npm_status("New App", True)) == [("react", "1.0.0", "2.0.0")]
+    assert asyncio.run(utils.get_npm_status("Old App", True)) == [("jquery", "1.0.0", "2.0.0")]
+    assert asyncio.run(utils.get_npm_status("Both", True)) == [("react", "1.0.0", "2.0.0")]
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(utils.get_npm_status("No frontend", True))
 
 
 def test_check_requirements_installable_raises_on_pip_failure(tmp_path, monkeypatch):

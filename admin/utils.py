@@ -220,7 +220,11 @@ async def get_npm_status(
     title: str, show_only_outdated: bool = False
 ) -> Iterable[tuple[str, Optional[str], Optional[str]]]:
     folder = get_env_var("REPO_PREFIX") + get_process_name(title)
-    async with aiofiles.open(f"{folder}/static/package.json", "r") as f:
+    path = f"{folder}/frontend/package.json"
+    if not os.path.exists(path):
+        path = f"{folder}/static/package.json"
+
+    async with aiofiles.open(path, "r") as f:
         content = json.loads(await f.read())
         dependencies = content.get("dependencies", {})
         async with ClientSession() as _session:
