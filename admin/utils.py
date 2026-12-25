@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 import uuid
 from datetime import datetime, UTC
 from functools import cache, wraps
@@ -333,23 +334,28 @@ async def check_requirements_installable(folder_name: str) -> None:
     """Raise RuntimeError if the site's requirements files cannot be installed together."""
     pip = f"{ENV_FOLDER}/{os.path.basename(folder_name)}/bin/pip"
     requirement_args = [arg for file_name in REQUIREMENTS_FILES for arg in ("-r", file_name)]
-    proc = await asyncio.create_subprocess_exec(
-        pip,
-        "install",
-        "--dry-run",
-        "--quiet",
-        "--no-cache-dir",
-        "--disable-pip-version-check",
-        # Building an sdist runs its setup.py; wheels resolve without executing package code.
-        "--only-binary",
-        ":all:",
-        *[arg for name in SDIST_ALLOWED for arg in ("--no-binary", name)],
-        *requirement_args,
-        cwd=folder_name,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
+    # Even a dry run clones "-e git+..." requirements, by default into the site's live env, where git then refuses to
+    # reuse a clone that belongs to another user ("dubious ownership").
+    with tempfile.TemporaryDirectory(prefix="pip-src-") as src_folder:
+        proc = await asyncio.create_subprocess_exec(
+            pip,
+            "install",
+            "--dry-run",
+            "--quiet",
+            "--no-cache-dir",
+            "--disable-pip-version-check",
+            "--src",
+            src_folder,
+            # Building an sdist runs its setup.py; wheels resolve without executing package code.
+            "--only-binary",
+            ":all:",
+            *[arg for name in SDIST_ALLOWED for arg in ("--no-binary", name)],
+            *requirement_args,
+            cwd=folder_name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
     if proc.returncode:
         raise RuntimeError(f"Updated requirements for {folder_name} do not install:\n{stderr.decode()[-3000:]}")
 

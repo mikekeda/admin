@@ -47,9 +47,7 @@ def _test_page(url: str) -> None:
     assert response.status == 200
 
 
-@pytest.fixture
-async def setup():
-    """Create test databases and tables for tests and drop them after."""
+async def _create_tables() -> None:
     engine = create_async_engine(DB_URL)
 
     async with engine.begin() as conn:
@@ -68,10 +66,25 @@ async def setup():
         )
         await conn.commit()
 
-    yield engine
+    await engine.dispose()
+
+
+async def _drop_tables() -> None:
+    engine = create_async_engine(DB_URL)
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
+
+    await engine.dispose()
+
+
+@pytest.fixture
+def setup():
+    """Create test databases and tables for tests and drop them after."""
+    # A plain fixture: the tests are not async, and an async fixture would need a pytest plugin to run it.
+    asyncio.run(_create_tables())
+    yield
+    asyncio.run(_drop_tables())
 
 
 def test_home_page(setup):
@@ -186,6 +199,29 @@ def test_check_requirements_installable_raises_on_pip_failure(tmp_path, monkeypa
 
     pip.write_text("#!/bin/sh\nexit 0\n")
     asyncio.run(utils.check_requirements_installable(str(site)))
+
+
+def test_check_requirements_installable_clones_outside_the_site_env(tmp_path, monkeypatch):
+    site = tmp_path / "sites" / "demo"
+    site.mkdir(parents=True)
+    env = tmp_path / "env" / "demo"
+    (env / "bin").mkdir(parents=True)
+    pip = env / "bin" / "pip"
+    # Like real pip, clone editable requirements into --src (default: src/ in the env) even on a dry run.
+    pip.write_text(
+        "#!/bin/sh\n"
+        f"src={env}/src\n"
+        'while [ $# -gt 0 ]; do [ "$1" = --src ] && src=$2; shift; done\n'
+        'mkdir -p "$src/django-jenkins"\n'
+        f'echo "$src" > {tmp_path}/src_used\n'
+    )
+    pip.chmod(0o755)
+    monkeypatch.setattr(utils, "ENV_FOLDER", str(tmp_path / "env"))
+
+    asyncio.run(utils.check_requirements_installable(str(site)))
+
+    assert not (env / "src").exists()
+    assert not os.path.exists((tmp_path / "src_used").read_text().strip())
 
 
 def test_update_requirements_restores_files_when_not_installable(tmp_path, monkeypatch):
