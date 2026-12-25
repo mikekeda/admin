@@ -14,15 +14,17 @@ import aiofiles
 from aiohttp import ClientConnectorError, ClientError, ClientSession
 import git
 from sanic.log import logger
+from sanic.exceptions import SanicException
 from sanic.request import Request
 from sanic import response
 from sanic_session.base import SessionDict
-from sqlalchemy import and_, select, insert, update
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from admin.app import app, session
-from admin.models import APIKey, JenkinsBuild, Repo
+from admin.models import APIKey, BuildStatus, JenkinsBuild, Repo
 from admin.settings import (
     API_KEY_HEADER,
     LOGOUT_REDIRECT_URL,
@@ -510,7 +512,16 @@ def count_violations(report: str, pattern: re.Pattern) -> Optional[int]:
 
 
 async def save_build_info(engine: AsyncEngine, jenkins_site: str, build_number: int, status: str) -> None:
-    """Save Jenkins build info."""
+    """Save Jenkins build info; raise if that is not possible."""
+    if status not in BuildStatus.__members__:
+        raise SanicException(f"Unknown build status: {status}", 400)
+
+    title = jenkins_site.replace("_", " ")
+    async with engine.connect() as conn:
+        site_id = (await conn.execute(select(Repo.id).where(Repo.title == title))).scalar_one_or_none()
+    if site_id is None:
+        raise SanicException(f"No app called {title}", 404)
+
     values = {}
     if status == "SUCCESS":
         # Get test_coverage.
@@ -555,34 +566,17 @@ async def save_build_info(engine: AsyncEngine, jenkins_site: str, build_number: 
                     )
 
     async with engine.connect() as conn:
-        site = jenkins_site.replace("_", " ")
-        repo = (await conn.execute(select(Repo.id).where(Repo.title == site))).one()
-
         if status == "STARTED":
-            await conn.execute(
-                insert(JenkinsBuild).values(
-                    site_id=repo.id,
-                    number=build_number,
-                    status=status,
-                )
-            )
+            await conn.execute(insert(JenkinsBuild).values(site_id=site_id, number=build_number, status=status))
         else:
-            (
-                await conn.execute(
-                    update(JenkinsBuild)
-                    .where(
-                        and_(
-                            JenkinsBuild.site_id == repo.id,
-                            JenkinsBuild.number == build_number,
-                        )
-                    )
-                    .values(
-                        status=status,
-                        finished=(datetime.now() if status in {"SUCCESS", "FAILURE", "ABORTED"} else None),
-                        **values,
-                    )
-                    .returning(JenkinsBuild.id)
-                )
-            ).one()
+            now = datetime.now()
+            values["status"] = status
+            values["finished"] = now if status in {"SUCCESS", "FAILURE", "ABORTED"} else None
+            # Usually updates the row that STARTED created; inserts one if that call was lost.
+            await conn.execute(
+                insert(JenkinsBuild)
+                .values(site_id=site_id, number=build_number, started=now, **values)
+                .on_conflict_do_update(constraint="unique_build", set_=values)
+            )
 
         await conn.commit()

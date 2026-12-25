@@ -101,6 +101,8 @@ async def init_cache(_app: Sanic) -> None:
         f"{SANIC_CONFIG['DB_USER']}:{SANIC_CONFIG['DB_PASSWORD']}"
         f"@{SANIC_CONFIG['DB_HOST']}/{SANIC_CONFIG['DB_DATABASE']}",
         pool_size=5,
+        # A Postgres restart leaves dead connections in the pool; without this the next request fails on one.
+        pool_pre_ping=True,
     )
 
     # A blocking pool makes request bursts (one lookup per package per site) wait for a connection instead of failing.
@@ -161,7 +163,8 @@ async def on_response(request: Request, response) -> None:
 @app.exception(Exception)
 async def exception_handler(request: Request, exception: Exception, **__) -> response.HTTPResponse:
     """Exception handler returns error in json format."""
-    status_code = getattr(exception, "status_code", 500)
+    # Redis errors have a status_code too, but it is None.
+    status_code = getattr(exception, "status_code", None) or 500
     error = " ".join(str(arg) for arg in exception.args)
 
     if status_code == 500:

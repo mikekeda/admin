@@ -238,8 +238,8 @@ async def available_frontend_updates_api(_, site: str):
 @app.route("/api/build/<site>/<build_number>/<status>", methods={"POST"})
 @api_authentication()
 async def build_api(request, site: str, build_number: int, status: str) -> response.HTTPResponse:
-    """Jenkins build status endpoint."""
-    asyncio.create_task(save_build_info(request.app.ctx.engine, site, build_number, status))
+    """Jenkins build status endpoint; answers 201 only when the build is saved."""
+    await save_build_info(request.app.ctx.engine, site, build_number, status)
 
     return response.json({"status": "ok"}, 201)
 

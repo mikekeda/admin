@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import git
-from sqlalchemy import insert, select
+from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import create_async_engine
 import pytest
 
@@ -16,7 +17,8 @@ if os.environ.get("ADMIN_DB_NAME") is None:
     os.environ["ADMIN_DB_NAME"] = "test_admin"
 
 from admin import utils, views
-from admin.models import Base, hash_password, JenkinsBuild, Repo, User
+from admin.app import exception_handler, init_cache
+from admin.models import APIKey, Base, hash_password, JenkinsBuild, Repo, User
 from admin.views import app
 from admin.settings import get_env_var
 
@@ -210,18 +212,26 @@ async def _add_repo() -> None:
     await engine.dispose()
 
 
-def test_save_build_info_tells_a_missing_linter_from_no_violations(setup, tmp_path, monkeypatch):
+@pytest.fixture
+def reports(setup, tmp_path, monkeypatch):
+    """The reports folder of Jenkins build 7 of Jess blog."""
+
     async def is_black(site):
         return ""
 
-    reports = tmp_path / "workspace" / "Jess_blog" / "reports"
-    reports.mkdir(parents=True)
+    folder = tmp_path / "workspace" / "Jess_blog" / "reports"
+    folder.mkdir(parents=True)
     build = tmp_path / "jobs" / "Jess_blog" / "builds" / "7"
     build.mkdir(parents=True)
     (build / "changelog.xml").write_text("commit abc123\n    Fix things\n")
     monkeypatch.setattr(utils, "JENKINS_HOME", str(tmp_path))
     monkeypatch.setattr(utils, "check_black_status", is_black)
     asyncio.run(_add_repo())
+
+    return folder
+
+
+def test_save_build_info_tells_a_missing_linter_from_no_violations(reports):
     asyncio.run(_save_build("STARTED"))
 
     for pep8, pylint, expected in (
@@ -240,6 +250,86 @@ def test_save_build_info_tells_a_missing_linter_from_no_violations(setup, tmp_pa
     (reports / "pylint.report").unlink()
     (saved,) = asyncio.run(_save_build("SUCCESS"))
     assert (saved.pep8_violations, saved.pylint_violations) == (None, None)
+
+
+@pytest.mark.parametrize("status", ["SUCCESS", "FAILURE"])
+def test_save_build_info_keeps_a_build_whose_start_was_lost(reports, status):
+    (saved,) = asyncio.run(_save_build(status))
+
+    assert (saved.number, saved.status.value) == (7, status)
+    assert saved.started == saved.finished
+
+
+async def _add_api_key() -> str:
+    key = os.urandom(16).hex()
+    engine = create_async_engine(DB_URL)
+    async with engine.begin() as conn:
+        user_id = (await conn.execute(select(User.id))).scalar_one()
+        await conn.execute(
+            insert(APIKey).values(user_id=user_id, prefix="testtest", hashed_key=hash_password(key), name="Jenkins")
+        )
+    await engine.dispose()
+    return f"testtest.{key}"
+
+
+async def _get_builds() -> list:
+    engine = create_async_engine(DB_URL)
+    async with engine.connect() as conn:
+        builds = (await conn.execute(select(JenkinsBuild))).fetchall()
+    await engine.dispose()
+    return [(build.number, build.status.value) for build in builds]
+
+
+def test_build_api_answers_201_only_when_the_build_is_saved(reports):
+    key = asyncio.run(_add_api_key())
+
+    def post(build: str, token: str = key) -> int:
+        _, response = app.test_client.post(f"/api/build/{build}", headers={"Authorization": token})
+        return response.status
+
+    assert post("Jess_blog/7/STARTED") == 201
+    assert asyncio.run(_get_builds()) == [(7, "STARTED")]
+    assert post("Jess_blog/7/SUCCESS") == 201
+    assert asyncio.run(_get_builds()) == [(7, "SUCCESS")]
+
+    assert post("Jess_blog/8/STARTED", "testtest.wrong") == 403
+    assert post("Jess_blog/8/BANANA") == 400
+    assert post("VR_Boxing/8/STARTED") == 404
+    assert post("Jess_blog/7/STARTED") == 500  # Already there.
+    assert post("Jess_blog/8/SUCCESS") == 500  # Jenkins has no such build.
+    assert asyncio.run(_get_builds()) == [(7, "SUCCESS")]
+
+
+def test_database_connections_survive_a_postgres_restart():
+    async def query_after_losing_the_connection():
+        await init_cache(app)
+        engine = app.ctx.engine
+        async with engine.connect() as conn:
+            pid = (await conn.execute(select(func.pg_backend_pid()))).scalar_one()
+
+        other = create_async_engine(DB_URL)
+        async with other.connect() as conn:
+            assert (await conn.execute(select(func.pg_terminate_backend(pid, 5000)))).scalar_one()
+        await other.dispose()
+
+        async with engine.connect() as conn:
+            assert (await conn.execute(select(func.pg_backend_pid()))).scalar_one() != pid
+        await engine.dispose()
+        await app.ctx.redis.close()
+
+    asyncio.run(query_after_losing_the_connection())
+
+
+def test_redis_errors_are_logged_and_answered_with_500(monkeypatch):
+    logged = []
+    monkeypatch.setattr("admin.app.logger", SimpleNamespace(exception=logged.append))
+    error = RedisConnectionError("Too many connections")
+
+    response = asyncio.run(exception_handler(SimpleNamespace(path="/api/build/Admin/1/STARTED"), error))
+
+    assert response.status == 500
+    assert json.loads(response.body) == {"error": "Too many connections"}
+    assert logged == [error]
 
 
 class _NpmSession:
