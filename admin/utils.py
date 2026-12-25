@@ -207,9 +207,10 @@ def format_requirement(package: str, current_version: Optional[str], new_version
 async def get_npm_version(
     package: str, current_version: str, _session: ClientSession
 ) -> tuple[str, Optional[str], Optional[str]]:
-    url = f"https://registry.npmjs.org/{package}"
+    # Only the latest release: without "/latest" npm sends every version ever published, megabytes for some packages.
+    url = f"https://registry.npmjs.org/{package}/latest"
     async with _session.get(url) as resp:
-        new_version = (await resp.json())["dist-tags"]["latest"]
+        new_version = (await resp.json())["version"]
 
     return package, current_version, new_version
 

@@ -239,6 +239,31 @@ def test_save_build_info_tells_a_missing_linter_from_no_violations(setup, tmp_pa
     assert (saved.pep8_violations, saved.pylint_violations) == (None, None)
 
 
+def test_get_npm_version_asks_only_for_the_latest_release():
+    requested = []
+
+    class Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return {"name": "@mui/material", "version": "9.6.0"}
+
+    class Session:
+        def get(self, url):
+            requested.append(url)
+            return Response()
+
+    # __wrapped__ skips the Redis cache.
+    result = asyncio.run(utils.get_npm_version.__wrapped__("@mui/material", "6.4.8", Session()))
+
+    assert result == ("@mui/material", "6.4.8", "9.6.0")
+    assert requested == ["https://registry.npmjs.org/@mui/material/latest"]
+
+
 def test_check_requirements_installable_raises_on_pip_failure(tmp_path, monkeypatch):
     site = tmp_path / "sites" / "demo"
     site.mkdir(parents=True)
