@@ -203,7 +203,8 @@ def format_requirement(package: str, current_version: Optional[str], new_version
     return f"{package}=={new_version or current_version}"
 
 
-@cached(ttl=60, args_slice=1)
+# The version is part of the cache key: apps can have different versions of the same package.
+@cached(ttl=60, args_slice=2)
 async def get_npm_version(
     package: str, current_version: str, _session: ClientSession
 ) -> tuple[str, Optional[str], Optional[str]]:

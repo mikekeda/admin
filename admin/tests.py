@@ -239,29 +239,58 @@ def test_save_build_info_tells_a_missing_linter_from_no_violations(setup, tmp_pa
     assert (saved.pep8_violations, saved.pylint_violations) == (None, None)
 
 
+class _NpmSession:
+    """Stands in for aiohttp's session: records the URLs and answers each with the same latest version."""
+
+    def __init__(self, latest: str):
+        self.latest = latest
+        self.requested = []
+
+    def get(self, url):
+        self.requested.append(url)
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def json(self):
+        return {"version": self.latest}
+
+
 def test_get_npm_version_asks_only_for_the_latest_release():
-    requested = []
-
-    class Response:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-        async def json(self):
-            return {"name": "@mui/material", "version": "9.6.0"}
-
-    class Session:
-        def get(self, url):
-            requested.append(url)
-            return Response()
+    session = _NpmSession("9.6.0")
 
     # __wrapped__ skips the Redis cache.
-    result = asyncio.run(utils.get_npm_version.__wrapped__("@mui/material", "6.4.8", Session()))
+    result = asyncio.run(utils.get_npm_version.__wrapped__("@mui/material", "6.4.8", session))
 
     assert result == ("@mui/material", "6.4.8", "9.6.0")
-    assert requested == ["https://registry.npmjs.org/@mui/material/latest"]
+    assert session.requested == ["https://registry.npmjs.org/@mui/material/latest"]
+
+
+def test_get_npm_version_does_not_mix_up_versions_of_different_apps(monkeypatch):
+    class Redis(dict):
+        async def get(self, key):
+            return super().get(key)
+
+        async def set(self, key, value, ex=None):
+            self[key] = value
+
+    monkeypatch.setattr(app.ctx, "redis", Redis(), raising=False)
+    session = _NpmSession("4.0.0")
+
+    async def check(version):
+        return list(await utils.get_npm_version("jquery", version, session))
+
+    assert asyncio.run(check("3.6.1")) == ["jquery", "3.6.1", "4.0.0"]
+    assert asyncio.run(check("3.7.1")) == ["jquery", "3.7.1", "4.0.0"]
+    assert len(session.requested) == 2
+
+    # The same version again comes from the cache.
+    assert asyncio.run(check("3.7.1")) == ["jquery", "3.7.1", "4.0.0"]
+    assert len(session.requested) == 2
 
 
 def test_check_requirements_installable_raises_on_pip_failure(tmp_path, monkeypatch):
