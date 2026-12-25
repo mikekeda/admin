@@ -1,10 +1,14 @@
 import asyncio
 import json
 import os
+import re
 import stat
 import subprocess
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from email import message_from_string
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import git
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -138,10 +142,16 @@ def test_login_page(setup):
     # Logout is POST-only.
     _, response = app.test_client.get("/logout", allow_redirects=False)
     assert response.status == 405
-    request, response = app.test_client.post("/logout", allow_redirects=False)
+    cookies = {"session": session_cookie}
+    request, response = app.test_client.post("/logout", allow_redirects=False, cookies=cookies)
     assert response.status == 302
     assert response.headers["Location"] == "/login"
     assert request.ctx.session.get("user") is None
+
+    # The old cookie no longer opens anything.
+    _, response = app.test_client.get("/", allow_redirects=False, cookies=cookies)
+    assert response.status == 302
+    assert response.headers["Location"] == "/login"
 
 
 def test_about_page(setup):
@@ -260,16 +270,18 @@ def test_save_build_info_keeps_a_build_whose_start_was_lost(reports, status):
     assert saved.started == saved.finished
 
 
-async def _add_api_key() -> str:
+async def _add_api_key(prefix: str = "testtest", **values) -> str:
     key = os.urandom(16).hex()
     engine = create_async_engine(DB_URL)
     async with engine.begin() as conn:
         user_id = (await conn.execute(select(User.id))).scalar_one()
         await conn.execute(
-            insert(APIKey).values(user_id=user_id, prefix="testtest", hashed_key=hash_password(key), name="Jenkins")
+            insert(APIKey).values(
+                user_id=user_id, prefix=prefix, hashed_key=hash_password(key), name="Jenkins", **values
+            )
         )
     await engine.dispose()
-    return f"testtest.{key}"
+    return f"{prefix}.{key}"
 
 
 async def _get_builds() -> list:
@@ -298,6 +310,18 @@ def test_build_api_answers_201_only_when_the_build_is_saved(reports):
     assert post("Jess_blog/7/STARTED") == 500  # Already there.
     assert post("Jess_blog/8/SUCCESS") == 500  # Jenkins has no such build.
     assert asyncio.run(_get_builds()) == [(7, "SUCCESS")]
+
+
+def test_build_api_rejects_revoked_and_expired_keys(setup):
+    day = timedelta(days=1)
+    for prefix, values, expected in (
+        ("currentk", {"expiry_date": datetime.now() + day}, 404),  # Accepted: the answer is about the unknown app.
+        ("expiredk", {"expiry_date": datetime.now() - day}, 403),
+        ("revokedk", {"revoked": True}, 403),
+    ):
+        key = asyncio.run(_add_api_key(prefix, **values))
+        _, response = app.test_client.post("/api/build/Nope/1/STARTED", headers={"Authorization": key})
+        assert (prefix, response.status) == (prefix, expected)
 
 
 def test_database_connections_survive_a_postgres_restart():
@@ -371,8 +395,13 @@ class _FakeRedis(dict):
         self[key] = value
 
 
+def _fake_cache(monkeypatch) -> None:
+    """Keep cached() away from the real Redis: Jenkins runs these tests next to the live dashboard, which uses it."""
+    monkeypatch.setattr(utils, "app", SimpleNamespace(ctx=SimpleNamespace(redis=_FakeRedis())))
+
+
 def test_get_npm_version_does_not_mix_up_versions_of_different_apps(monkeypatch):
-    monkeypatch.setattr(app.ctx, "redis", _FakeRedis(), raising=False)
+    _fake_cache(monkeypatch)
     session = _NpmSession("4.0.0")
 
     async def check(version):
@@ -584,7 +613,7 @@ def demo_app(tmp_path, monkeypatch):
     monkeypatch.setenv("ADMIN_REPO_PREFIX", f"{tmp_path}/sites/")
     monkeypatch.setattr(utils, "ENV_FOLDER", str(tmp_path / "env"))
     monkeypatch.setattr(utils, "ClientSession", _FakePyPI)
-    monkeypatch.setattr(app.ctx, "redis", _FakeRedis(), raising=False)
+    _fake_cache(monkeypatch)
 
     return work
 
@@ -662,10 +691,117 @@ def _record_updates(monkeypatch) -> list:
     return calls
 
 
-def _login() -> dict:
+def _login(**kwargs) -> dict:
     credentials = {"username": test_username, "password": test_password}
-    _, response = app.test_client.post("/login", data=credentials, allow_redirects=False)
+    _, response = app.test_client.post("/login", data=credentials, allow_redirects=False, **kwargs)
     return {"session": response.cookies["session"]}
+
+
+def test_every_route_needs_a_login_except_the_public_ones(setup, monkeypatch):
+    calls = _record_updates(monkeypatch)
+    public = {"about_page", "logout_page", "LoginView", "static", "build_api"}  # build_api needs an API key instead.
+    checked = set()
+
+    for route in list(app.router.routes):
+        if route.name.removeprefix("admin.") in public:
+            continue
+        url = "/" + re.sub("<.*?>", "x", route.path)
+        for method in route.methods:
+            _, response = getattr(app.test_client, method.lower())(url, allow_redirects=False)
+            answer = (response.status, response.headers.get("Location"))
+            assert (method, url, answer) == (method, url, (302, "/login"))
+            checked.add((method, url))
+
+    assert {("POST", "/"), ("POST", "/sites/x/update"), ("GET", "/sites/x"), ("GET", "/sites/x/x")} <= checked
+    assert calls == []
+
+
+def test_login_replaces_the_session_id(setup):
+    # Someone else may know an id from before the login.
+    assert _login(cookies={"session": "known-before"})["session"] != "known-before"
+
+
+def test_session_cookie_is_protected_in_production(setup, monkeypatch):
+    monkeypatch.setitem(app.config, "DEBUG", False)
+    credentials = {"username": test_username, "password": test_password}
+
+    _, response = app.test_client.post("/login", data=credentials, allow_redirects=False)
+
+    cookie, *attributes = response.headers["Set-Cookie"].split("; ")
+    assert cookie.startswith("__Host-session=")
+    assert {"Path=/", "HttpOnly", "Secure", "SameSite=Strict"} <= set(attributes)
+
+
+@pytest.fixture
+def demo_page(setup, demo_app, tmp_path, monkeypatch) -> dict:
+    """Put the demo app on the dashboard, with a build, a virtualenv and a log; return the cookies of a login."""
+
+    async def add_rows():
+        engine = create_async_engine(DB_URL)
+        async with engine.begin() as conn:
+            # Nothing listens on port 1, so the status check fails at once without leaving this machine.
+            demo = insert(Repo).values(title="Demo", name="demo", url="http://127.0.0.1:1", processes=[True])
+            site_id = (await conn.execute(demo.returning(Repo.id))).scalar_one()
+            await conn.execute(insert(JenkinsBuild).values(site_id=site_id, number=7, status="SUCCESS"))
+        await engine.dispose()
+
+    asyncio.run(add_rows())
+    (tmp_path / "env" / "demo" / "bin" / "python3.13").touch()
+    logs = tmp_path / "log" / "demo"
+    logs.mkdir(parents=True)
+    (logs / "error.log").write_text("something broke\n")
+    (logs / "notes.txt").write_text("private\n")
+    (tmp_path / "log" / "other.log").write_text("private\n")
+    monkeypatch.setenv("ADMIN_LOG_FOLDER", str(tmp_path / "log"))
+    monkeypatch.setenv("ADMIN_SUPERVISOR_CMD", "echo RUNNING; : {process}")
+
+    return _login()
+
+
+def test_home_page_lists_an_app(demo_page):
+    _, response = app.test_client.get("/", cookies=demo_page)
+
+    assert response.status == 200
+    for text in ('name="backend__Demo"', "/sites/Demo/error.log", "3.13"):
+        assert text in response.text
+
+
+def test_app_page_shows_outdated_packages(demo_page):
+    _, response = app.test_client.get("/sites/Demo", cookies=demo_page)
+
+    assert response.status == 200
+    for text in ('name="celery"', "5.6.3", "5.7.0"):
+        assert text in response.text
+
+    _, response = app.test_client.get("/sites/Unknown", cookies=demo_page)
+    assert response.status == 404
+
+
+def test_log_page_serves_only_logs_of_the_app(demo_page):
+    for name, expected in (("error.log", 200), ("notes.txt", 403), ("..%2Fother.log", 404), ("missing.log", 404)):
+        _, response = app.test_client.get(f"/sites/Demo/{name}", cookies=demo_page)
+        assert (name, response.status) == (name, expected)
+        assert ("something broke" in response.text) == (name == "error.log")
+        assert "private" not in response.text
+
+
+def test_update_lookups_list_outdated_packages(demo_page, demo_app, monkeypatch):
+    def get(kind):
+        _, response = app.test_client.get(f"/api/{kind}/Demo", cookies=demo_page)
+        assert response.status == 200
+        return response.json
+
+    outdated = [["celery", "5.6.3", "5.7.0"], ["sqlalchemy[asyncio]", "2.1.9", "2.1.10"]]
+    assert get("available_updates") == {"requirements.txt": outdated}
+    assert get("frontend_updates") == []  # No package.json.
+
+    async def get_npm_version(package, current_version, _session):
+        return package, current_version, "2.0.0"
+
+    monkeypatch.setattr(utils, "get_npm_version", get_npm_version)
+    (demo_app / "static").mkdir()
+    (demo_app / "static" / "package.json").write_text('{"dependencies": {"react": "^1.0.0", "vite": "2.0.0"}}')
+    assert get("frontend_updates") == [["react", "1.0.0", "2.0.0"]]
 
 
 def test_home_page_updates_only_the_ticked_apps(setup, monkeypatch):
@@ -759,7 +895,6 @@ class _FakeSessionmaker:
 
 
 def test_check_sites_survives_failures_and_saves_metrics(monkeypatch):
-    from datetime import timedelta
     import requests
     from admin import tasks
 
@@ -792,6 +927,34 @@ def test_check_sites_survives_failures_and_saves_metrics(monkeypatch):
 
     assert [m["site"] for m in inserted] == [1, 3]
     assert alerted == ["Refused", "Broken"]
+
+
+def test_alert_email_names_the_site(monkeypatch):
+    from admin import tasks
+
+    smtp = MagicMock()
+    monkeypatch.setattr(tasks.smtplib, "SMTP", smtp)
+
+    tasks.send_email(SimpleNamespace(title="Demo", url="https://demo.example.com"))
+
+    _, recipient, message = smtp.return_value.sendmail.call_args.args
+    message = message_from_string(message)
+    assert recipient == message["To"] == tasks.EMAIL_CONFIG["recipient"]
+    assert message["Subject"] == "[ALERT] Failure of uptime check on Demo"
+    html = message.get_payload()[1].get_payload(decode=True).decode()
+    assert "An uptime check on Demo is failing." in html
+    assert 'href="https://demo.example.com"' in html
+
+
+def test_uptime_check_runs_every_hour():
+    from celery.schedules import crontab
+    from admin import tasks
+    from admin.celery import app as celery
+
+    (entry,) = celery.conf.beat_schedule.values()
+
+    assert entry["task"] == tasks.check_sites.name
+    assert entry["schedule"] == crontab(minute=0)
 
 
 def test_api_authentication_does_not_log_in(monkeypatch):
