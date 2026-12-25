@@ -32,8 +32,9 @@ from admin.settings import (
 )
 
 REQUIREMENTS_FILES = ("requirements.txt", "requirements-dev.txt")
-# Pinned by sites but published without wheels (checked 2026-11); everything else must resolve to a wheel.
-SDIST_ALLOWED = ("flask-testing", "langid", "pylint-flask")
+# Pinned by sites but published without wheels, or without Linux ARM ones for this server (numpy-financial); checked
+# 2026-12. Everything else must resolve to a wheel.
+SDIST_ALLOWED = ("flask-testing", "langid", "numpy-financial", "pylint-flask")
 # Only exact pins are auto-updated; extras stay on the line but are not part of the PyPI project name.
 REQUIREMENT_RE = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?P<extras>\[[^\]]*\])?==(?P<version>\S+)$")
 # Matches pylint's default ("f.py:1:0: C0114:") and parseable ("f.py:1: [C0114(...)") formats.
