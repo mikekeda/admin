@@ -24,11 +24,11 @@ from admin.settings import (
 )
 from admin.utils import (
     api_authentication,
-    check_supervisor_status,
     get_log_files,
     get_process_name,
     get_requirements_statuses,
     get_site_status,
+    get_supervisor_statuses,
     login,
     login_required,
     logout,
@@ -65,23 +65,8 @@ class HomePageView(HTTPMethodView):
             if row.status == BuildStatus.SUCCESS:
                 last_successful_builds[row.site_id] = row
 
-        # Collect processes names.
-        processes = []
-        for site in sites:
-            processes.extend(
-                [
-                    f"{get_process_name(site.title)}{['', '_celery', '_celerybeat'][i]}"
-                    for i, _ in enumerate(site.processes)
-                ]
-            )
-
-        # Check supervisor statuses.
-        supervisor_statuses = await asyncio.gather(
-            *[check_supervisor_status(process) for process in processes]  # check supervisor statuses
-        )
-
+        process_statuses = await get_supervisor_statuses()
         python_versions = [get_python_version(site.title) for site in sites]
-        process_statuses = dict(zip(processes, supervisor_statuses))
         builds_per_site = [builds[site.id][-5:] for site in sites]
         last_successful_builds = [last_successful_builds.get(site.id) for site in sites]
         logs_files = (get_log_files(site, process_statuses) for site in sites)
@@ -127,16 +112,12 @@ async def site_page(request, repo_name: str):
     sites = await ex(select(Repo).with_only_columns(Repo.title).order_by(Repo.title))
     sites = [site.title for site in sites]
 
-    processes = [
-        f"{get_process_name(site.title)}{['', '_celery', '_celerybeat'][i]}" for i, _ in enumerate(site.processes)
-    ]
-
     async with ClientSession() as _session:
         (
             metrics,
             builds,
             site_status,
-            supervisor_statuses,
+            process_statuses,
             requirements_statuses,
         ) = await asyncio.gather(
             ex(
@@ -160,7 +141,7 @@ async def site_page(request, repo_name: str):
                 .limit(10)
             ),
             get_site_status(site.url, _session),
-            asyncio.gather(*[check_supervisor_status(process) for process in processes]),  # check supervisor statuses
+            get_supervisor_statuses(),
             get_requirements_statuses(site.title),
         )
 
@@ -187,7 +168,6 @@ async def site_page(request, repo_name: str):
         for b in builds
     ]
 
-    process_statuses = dict(zip(processes, supervisor_statuses))
     logs_files = get_log_files(site, process_statuses)
 
     return await jinja.render_async(

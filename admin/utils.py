@@ -46,6 +46,7 @@ PEP8_VIOLATION_RE = re.compile(r"^.+:\d+:\d+: [EWC]\d{3} ")
 LINTER_MISSING_RE = re.compile(r": (?:not found|No such file or directory)$")
 # Shared by the check and the "make black" action so they agree; matches the 120 used by pycodestyle in Jenkins.
 BLACK_OPTIONS = '--line-length 120 --extend-exclude "/(migrations|alembic|node_modules)/"'
+SUPERVISOR_STATUS_CMD = "/usr/bin/supervisorctl status"
 
 
 def cached(ttl: int = None, args_slice: int = None):
@@ -137,10 +138,10 @@ async def get_site_status(url: str, _session: ClientSession) -> int:
 
 
 @cached(ttl=60)
-async def check_supervisor_status(process: str) -> str:
-    """Check supervisor status of given process."""
+async def get_supervisor_statuses() -> dict[str, str]:
+    """Return the status of every supervisor process by its name; one call, because each takes 0.2 s of CPU."""
     proc = await asyncio.create_subprocess_shell(
-        get_env_var("SUPERVISOR_CMD").format(process=quote(process)),
+        SUPERVISOR_STATUS_CMD,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -148,7 +149,9 @@ async def check_supervisor_status(process: str) -> str:
     if stderr:
         logger.warning("Error getting supervisor status: " + stderr.decode())
 
-    return stdout.decode().strip()
+    # A line is "admin_celery    RUNNING   pid 1112871, uptime 10:03:13".
+    lines = [line.split() for line in stdout.decode().splitlines()]
+    return {line[0]: line[1] for line in lines if len(line) > 1}
 
 
 @cached(ttl=300)
@@ -167,13 +170,15 @@ async def check_black_status(site: str) -> str:
 
 def get_log_files(repo: Row, process_statuses: dict[str, str]) -> Iterator[tuple[str, str]]:
     """Return log file name with corresponding supervisor status."""
+    name = get_process_name(repo.title)
+    web, worker, beat = [process_statuses.get(name + suffix, "NOT FOUND") for suffix in ("", "_celery", "_celerybeat")]
     if len(repo.processes) >= 1:
-        yield "error.log", process_statuses[get_process_name(repo.title)]
-        yield "out.log", process_statuses[get_process_name(repo.title)]
+        yield "error.log", web
+        yield "out.log", web
     if len(repo.processes) >= 2:
-        yield "worker.log", process_statuses[f"{get_process_name(repo.title)}_celery"]
+        yield "worker.log", worker
     if len(repo.processes) >= 3:
-        yield "beat.log", process_statuses[f"{get_process_name(repo.title)}_celerybeat"]
+        yield "beat.log", beat
 
 
 @cached(ttl=60, args_slice=1)

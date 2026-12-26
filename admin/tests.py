@@ -88,8 +88,10 @@ async def _drop_tables() -> None:
 
 
 @pytest.fixture
-def setup():
+def setup(monkeypatch):
     """Create test databases and tables for tests and drop them after."""
+    _fake_cache(monkeypatch)
+    monkeypatch.setattr(utils, "SUPERVISOR_STATUS_CMD", "true")  # Prints nothing; the real one must not be asked.
     # A plain fixture: the tests are not async, and an async fixture would need a pytest plugin to run it.
     asyncio.run(_create_tables())
     yield
@@ -753,7 +755,7 @@ def demo_page(setup, demo_app, tmp_path, monkeypatch) -> dict:
     (logs / "notes.txt").write_text("private\n")
     (tmp_path / "log" / "other.log").write_text("private\n")
     monkeypatch.setenv("ADMIN_LOG_FOLDER", str(tmp_path / "log"))
-    monkeypatch.setenv("ADMIN_SUPERVISOR_CMD", "echo RUNNING; : {process}")
+    monkeypatch.setattr(utils, "SUPERVISOR_STATUS_CMD", "echo 'demo   RUNNING   pid 1, uptime 0:01:00'")
 
     return _login()
 
@@ -762,15 +764,37 @@ def test_home_page_lists_an_app(demo_page):
     _, response = app.test_client.get("/", cookies=demo_page)
 
     assert response.status == 200
-    for text in ('name="backend__Demo"', "/sites/Demo/error.log", "3.13"):
+    for text in ('name="backend__Demo"', "/sites/Demo/error.log", 'title="RUNNING"', "3.13"):
         assert text in response.text
+
+
+def test_supervisor_is_asked_once_and_each_log_gets_its_own_status(tmp_path, monkeypatch):
+    _fake_cache(monkeypatch)
+    calls, output = tmp_path / "calls", tmp_path / "output"
+    output.write_text(
+        "demo                             RUNNING   pid 1112848, uptime 10:03:16\n"
+        "demo_celery                      FATAL     Exited too quickly (process log may have details)\n"
+        "synergy                          STOPPED   Dec 26 08:00 AM\n"
+    )
+    monkeypatch.setattr(utils, "SUPERVISOR_STATUS_CMD", f"echo asked >> {calls}; cat {output}")
+
+    asyncio.run(utils.get_supervisor_statuses())
+    statuses = asyncio.run(utils.get_supervisor_statuses())  # From the cache.
+
+    assert calls.read_text() == "asked\n"
+    assert dict(utils.get_log_files(SimpleNamespace(title="Demo", processes=[True] * 3), statuses)) == {
+        "error.log": "RUNNING",
+        "out.log": "RUNNING",
+        "worker.log": "FATAL",
+        "beat.log": "NOT FOUND",
+    }
 
 
 def test_app_page_shows_outdated_packages(demo_page):
     _, response = app.test_client.get("/sites/Demo", cookies=demo_page)
 
     assert response.status == 200
-    for text in ('name="celery"', "5.6.3", "5.7.0"):
+    for text in ('name="celery"', "5.6.3", "5.7.0", 'title="RUNNING"'):
         assert text in response.text
 
     _, response = app.test_client.get("/sites/Unknown", cookies=demo_page)
