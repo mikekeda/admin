@@ -30,7 +30,7 @@ from admin.settings import (
     LOGOUT_REDIRECT_URL,
     ENV_FOLDER,
     JENKINS_HOME,
-    get_env_var,
+    REPO_PREFIX,
 )
 
 REQUIREMENTS_FILES = ("requirements.txt", "requirements-dev.txt")
@@ -158,7 +158,7 @@ async def get_supervisor_statuses() -> dict[str, str]:
 @cached(ttl=300)
 async def check_black_status(site: str) -> str:
     """Check if code is black."""
-    folder = get_env_var("REPO_PREFIX") + get_process_name(site)
+    folder = REPO_PREFIX + get_process_name(site)
     proc = await asyncio.create_subprocess_shell(
         f"cd {quote(folder)} && black --check . {BLACK_OPTIONS}",
         stdout=asyncio.subprocess.PIPE,
@@ -233,7 +233,7 @@ async def get_npm_version(
 async def get_npm_status(
     title: str, show_only_outdated: bool = False
 ) -> Iterable[tuple[str, Optional[str], Optional[str]]]:
-    folder = get_env_var("REPO_PREFIX") + get_process_name(title)
+    folder = REPO_PREFIX + get_process_name(title)
     path = f"{folder}/frontend/package.json"
     if not os.path.exists(path):
         path = f"{folder}/static/package.json"
@@ -279,7 +279,7 @@ async def get_requirements_status(
 async def get_requirements_statuses(
     title: str,
 ) -> dict[str, tuple[str, Optional[str], Optional[str]]]:
-    folder = get_env_var("REPO_PREFIX") + get_process_name(title)
+    folder = REPO_PREFIX + get_process_name(title)
 
     requirements_status, requirements_dev_status = await asyncio.gather(
         *[
@@ -425,7 +425,7 @@ async def update_requirements_txt(packages: Optional[set[str]], folder_name: str
 
 def repo_to_folder(repo_name: str) -> str:
     """Convert repository name to folder name."""
-    return get_env_var("REPO_PREFIX") + (
+    return REPO_PREFIX + (
         repo_name.replace("%20", " ").lower().replace("-", "_").replace(" ", "_").replace("/", "").replace(".", "")
     )
 

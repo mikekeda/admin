@@ -17,10 +17,12 @@ from admin.app import app, jinja
 from admin.forms import CSRFForm, LoginForm
 from admin.models import Metric, Repo, JenkinsBuild, BuildStatus, authenticate
 from admin.settings import (
+    ACCESS_LOG,
+    KNOWN_REFEREES,
+    LOG_FOLDER,
     LOGIN_REDIRECT_URL,
     LOGOUT_REDIRECT_URL,
     SERVER_IP,
-    get_env_var,
 )
 from admin.utils import (
     api_authentication,
@@ -245,7 +247,7 @@ async def log_page(request, repo_name: str, file_name: str):
         raise SanicException("Bad file name", 403)
 
     folder = get_process_name(repo_name)
-    logs = f"{get_env_var('LOG_FOLDER')}/{folder}/{file_name}"
+    logs = f"{LOG_FOLDER}/{folder}/{file_name}"
     if not os.path.exists(logs):
         raise SanicException("File not found", 404)
 
@@ -306,9 +308,7 @@ async def logs_page(request):
         (request.headers.get("x-forwarded-for") or "").split(",")[0],
     }
 
-    known_referees = set((get_env_var("KNOWN_REFEREES") or "").split(","))
-
-    async with aiofiles.open(get_env_var("ACCESS_LOG"), "r", encoding="ISO-8859-1") as f:
+    async with aiofiles.open(ACCESS_LOG, "r", encoding="ISO-8859-1") as f:
         async for line in f:
             line = json.loads(line)
             if (
@@ -317,7 +317,7 @@ async def logs_page(request):
                 and any(
                     (
                         line[1] in known_ips,
-                        line[7] in known_referees,
+                        line[7] in KNOWN_REFEREES,
                         line[8] in known_user_agents,
                     )
                 )

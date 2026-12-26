@@ -44,7 +44,12 @@ SECRET_KEY = get_env_var("SECRET_KEY", "$2b$12$MWTgOhUlHUPKLkL0MO65UO")
 DEBUG = bool(get_env_var("DEBUG", "True"))
 LOGIN_REDIRECT_URL = "/"
 LOGOUT_REDIRECT_URL = "/login"
+# Read once, at start: a lookup takes 6 ms, during which the app cannot do anything else.
 ENV_FOLDER = get_env_var("ENV_FOLDER")
+REPO_PREFIX = get_env_var("REPO_PREFIX")
+LOG_FOLDER = get_env_var("LOG_FOLDER")
+ACCESS_LOG = get_env_var("ACCESS_LOG")
+KNOWN_REFEREES = set(get_env_var("KNOWN_REFEREES").split(","))
 JENKINS_HOME = get_env_var("JENKINS_HOME")
 SERVER_IP = get_env_var("SERVER_IP")
 API_KEY_HEADER = "Authorization"

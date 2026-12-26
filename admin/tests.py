@@ -456,7 +456,7 @@ def test_get_npm_status_reads_package_json_from_frontend_or_static(tmp_path, mon
     async def get_npm_version(package, current_version, _session):
         return package, current_version, "2.0.0"
 
-    monkeypatch.setenv("ADMIN_REPO_PREFIX", f"{tmp_path}/")
+    monkeypatch.setattr(utils, "REPO_PREFIX", f"{tmp_path}/")
     monkeypatch.setattr(utils, "get_npm_version", get_npm_version)
 
     assert asyncio.run(utils.get_npm_status("New App", True)) == [("react", "1.0.0", "2.0.0")]
@@ -636,7 +636,7 @@ def demo_app(tmp_path, monkeypatch):
     pip.write_text(f"#!/bin/sh\ncat requirements.txt > {tmp_path}/checked_by_pip\n")
     pip.chmod(0o755)
 
-    monkeypatch.setenv("ADMIN_REPO_PREFIX", f"{tmp_path}/sites/")
+    monkeypatch.setattr(utils, "REPO_PREFIX", f"{tmp_path}/sites/")
     monkeypatch.setattr(utils, "ENV_FOLDER", str(tmp_path / "env"))
     monkeypatch.setattr(utils, "ClientSession", _FakePyPI)
     _fake_cache(monkeypatch)
@@ -778,7 +778,7 @@ def demo_page(setup, demo_app, tmp_path, monkeypatch) -> dict:
     (logs / "error.log").write_text("something broke\n")
     (logs / "notes.txt").write_text("private\n")
     (tmp_path / "log" / "other.log").write_text("private\n")
-    monkeypatch.setenv("ADMIN_LOG_FOLDER", str(tmp_path / "log"))
+    monkeypatch.setattr(views, "LOG_FOLDER", str(tmp_path / "log"))
     monkeypatch.setattr(utils, "SUPERVISOR_STATUS_CMD", "echo 'demo   RUNNING   pid 1, uptime 0:01:00'")
 
     return _login()
@@ -842,6 +842,15 @@ def test_app_page_shows_outdated_packages(demo_page):
 
     _, response = app.test_client.get("/sites/Unknown", cookies=demo_page)
     assert response.status == 404
+
+
+def test_pages_do_not_ask_the_metadata_service(demo_page, monkeypatch):
+    asked = []
+    monkeypatch.setattr("admin.settings.requests.get", lambda url, **_: asked.append(url))
+
+    for url in ("/", "/sites/Demo", "/sites/Demo/error.log", "/logs", "/metrics", "/api/available_updates/Demo"):
+        _, response = app.test_client.get(url, cookies=demo_page)
+        assert (url, response.status, asked) == (url, 200, [])
 
 
 def test_log_page_serves_only_logs_of_the_app(demo_page):
