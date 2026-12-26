@@ -182,7 +182,15 @@ def get_log_files(repo: Row, process_statuses: dict[str, str]) -> Iterator[tuple
         yield "beat.log", beat
 
 
-@cached(ttl=60, args_slice=1)
+# An hour, because PyPI sends megabytes per package. Errors are raised, not returned: cached() must not keep them.
+# The version is only part of the cache key: a pin just raised by hand must not be "updated" to an older kept answer.
+@cached(ttl=3600, args_slice=2)
+async def get_latest_pypi_version(package: str, _current_version: str, _session: ClientSession) -> str:
+    """Get the latest version of the given package."""
+    async with _session.get(f"https://pypi.org/pypi/{package}/json") as resp:
+        return (await resp.json())["info"]["version"]
+
+
 async def get_pypi_version(line: str, _session: ClientSession) -> tuple[str, Optional[str], Optional[str]]:
     """Get the current and latest version for given package."""
 
@@ -192,10 +200,8 @@ async def get_pypi_version(line: str, _session: ClientSession) -> tuple[str, Opt
 
     package = match["name"] + (match["extras"] or "")
     current_version = match["version"]
-    url = f"https://pypi.org/pypi/{match['name']}/json"
     try:
-        async with _session.get(url) as resp:
-            new_version = (await resp.json())["info"]["version"]
+        new_version = await get_latest_pypi_version(match["name"], current_version, _session)
     except (ClientError, KeyError, ValueError) as e:
         logger.warning("Error getting pypi info for %s: %s", package, repr(e))
         return package, current_version, None

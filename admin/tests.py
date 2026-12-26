@@ -390,16 +390,40 @@ def test_get_npm_version_asks_only_for_the_latest_release():
 
 
 class _FakeRedis(dict):
+    def __init__(self):
+        super().__init__()
+        self.expiry = {}
+
     async def get(self, key):
         return super().get(key)
 
     async def set(self, key, value, ex=None):
         self[key] = value
+        self.expiry[key] = ex
 
 
 def _fake_cache(monkeypatch) -> None:
     """Keep cached() away from the real Redis: Jenkins runs these tests next to the live dashboard, which uses it."""
     monkeypatch.setattr(utils, "app", SimpleNamespace(ctx=SimpleNamespace(redis=_FakeRedis())))
+
+
+def test_pypi_answers_are_kept_for_an_hour_but_errors_are_not(monkeypatch):
+    _fake_cache(monkeypatch)
+    pypi = _FakePyPI()
+    pypi.latest = {}
+
+    def check(line):
+        return list(asyncio.run(utils.get_pypi_version(line, pypi)))
+
+    assert check("celery==5.6.3") == ["celery", "5.6.3", None]  # PyPI does not answer.
+    pypi.latest = {"celery": "5.7.0"}
+    assert check("celery==5.6.3") == ["celery", "5.6.3", "5.7.0"]
+
+    pypi.latest = {"celery": "5.8.0"}
+    assert check("celery[redis]==5.6.3") == ["celery[redis]", "5.6.3", "5.7.0"]  # Kept.
+    # A pin just raised by hand is looked up again; the kept answer would offer a downgrade.
+    assert check("celery==5.8.0") == ["celery", "5.8.0", "5.8.0"]
+    assert list(utils.app.ctx.redis.expiry.values()) == [3600, 3600]
 
 
 def test_get_npm_version_does_not_mix_up_versions_of_different_apps(monkeypatch):
