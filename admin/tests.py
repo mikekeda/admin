@@ -790,6 +790,25 @@ def test_supervisor_is_asked_once_and_each_log_gets_its_own_status(tmp_path, mon
     }
 
 
+def test_supervisor_errors_are_logged(monkeypatch):
+    logged = []
+    monkeypatch.setattr(utils, "logger", SimpleNamespace(warning=logged.append))
+
+    for command in (
+        "echo 'demo   STOPPED   Dec 26 08:00 AM'; exit 3",  # Not an error: supervisor answered.
+        "echo 'unix:///var/run/supervisor.sock no such file'; exit 4",
+        "echo 'supervisorctl: not found' >&2; exit 127",
+    ):
+        _fake_cache(monkeypatch)
+        monkeypatch.setattr(utils, "SUPERVISOR_STATUS_CMD", command)
+        asyncio.run(utils.get_supervisor_statuses())
+
+    assert logged == [
+        "Error getting supervisor status: unix:///var/run/supervisor.sock no such file\n",
+        "Error getting supervisor status: supervisorctl: not found\n",
+    ]
+
+
 def test_app_page_shows_outdated_packages(demo_page):
     _, response = app.test_client.get("/sites/Demo", cookies=demo_page)
 

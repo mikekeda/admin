@@ -146,8 +146,9 @@ async def get_supervisor_statuses() -> dict[str, str]:
         stderr=asyncio.subprocess.PIPE,
     )
     stdout, stderr = await proc.communicate()
-    if stderr:
-        logger.warning("Error getting supervisor status: " + stderr.decode())
+    # supervisorctl prints its own errors to stdout; exit code 3 only means that some process is stopped.
+    if stderr or proc.returncode not in (0, 3):
+        logger.warning("Error getting supervisor status: " + (stderr or stdout).decode())
 
     # A line is "admin_celery    RUNNING   pid 1112871, uptime 10:03:13".
     lines = [line.split() for line in stdout.decode().splitlines()]
